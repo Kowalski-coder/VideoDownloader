@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VideoDownloader
 // @namespace    https://github.com/Kowalski-coder/VideoDownloader
-// @version      1.2.0
+// @version      1.2.1
 // @description  Detects video players on any website, adds an auto-fading download button in the top-left corner, and downloads the playing video in MP4 with original quality and audio.
 // @author       Kowalski-coder
 // @homepageURL  https://github.com/Kowalski-coder/VideoDownloader
@@ -1283,7 +1283,7 @@
   }
 
   function handleCobaltAutoPaste() {
-    if (!/(^|\.)cobalt\.tools$/i.test(location.hostname)) return false;
+    if (!/(^|\.)(cobalt\.tools|cobalt\.meowing\.de)$/i.test(location.hostname)) return false;
     try {
       const pending = typeof GM_getValue === 'function' ? GM_getValue('vd_pending_cobalt', null) : null;
       if (!pending || !pending.url || Date.now() - pending.ts > 60000) return true;
@@ -1327,7 +1327,7 @@
         if (typeof GM_setClipboard === 'function') GM_setClipboard(ytUrl);
         if (typeof GM_setValue === 'function') GM_setValue('vd_pending_cobalt', { url: ytUrl, ts: Date.now() });
       } catch {}
-      window.open('https://cobalt.tools/', '_blank', 'noopener');
+      window.open('https://cobalt.meowing.de/', '_blank', 'noopener');
       setStatusLabel('↗');
       setTimeout(() => setStatusLabel(''), 1500);
       return;

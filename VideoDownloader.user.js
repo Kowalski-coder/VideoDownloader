@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VideoDownloader
 // @namespace    https://github.com/Kowalski-coder/VideoDownloader
-// @version      1.2.2
+// @version      1.2.3
 // @description  Detects video players on any website, adds an auto-fading download button in the top-left corner, and downloads the playing video in MP4 with original quality and audio.
 // @author       Kowalski-coder
 // @homepageURL  https://github.com/Kowalski-coder/VideoDownloader
@@ -1284,33 +1284,52 @@
 
   function handleExternalAutoPaste() {
     if (!/(^|\.)(y2down\.cc|cobalt\.tools|cobalt\.meowing\.de)$/i.test(location.hostname)) return false;
+    if (window !== window.top) return true;
+
     try {
-      const pending = typeof GM_getValue === 'function' ? GM_getValue('vd_pending_cobalt', null) : null;
-      if (!pending || !pending.url || Date.now() - pending.ts > 60000) return true;
-      if (typeof GM_setValue === 'function') GM_setValue('vd_pending_cobalt', null);
+      let targetUrl = '';
+      if (location.hash.startsWith('#vd=')) {
+        targetUrl = decodeURIComponent(location.hash.slice(4));
+        history.replaceState(null, '', location.pathname + location.search);
+      }
+      if (!targetUrl) {
+        const pending = typeof GM_getValue === 'function' ? GM_getValue('vd_pending_cobalt', null) : null;
+        if (pending && pending.url && Date.now() - pending.ts <= 60000) {
+          targetUrl = pending.url;
+        }
+      }
+      if (!targetUrl) return true;
 
       let attempts = 0;
       const timer = setInterval(() => {
         attempts++;
-        const input = document.querySelector('#download-url, #link-area, input[type="url"], input[placeholder*="link" i], input[placeholder*="url" i], input');
+        const input = document.querySelector('#download-url, #link-area, input[name="url"], input[type="url"], input[placeholder*="url" i], input[placeholder*="link" i], input');
         if (input) {
           clearInterval(timer);
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-          if (setter) {
-            setter.call(input, pending.url);
-          } else {
-            input.value = pending.url;
-          }
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          input.dispatchEvent(new Event('change', { bubbles: true }));
+          if (typeof GM_setValue === 'function') GM_setValue('vd_pending_cobalt', null);
 
+          const fillInput = () => {
+            input.focus();
+            const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+            if (setter) {
+              setter.call(input, targetUrl);
+            } else {
+              input.value = targetUrl;
+            }
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+          };
+
+          fillInput();
           setTimeout(() => {
+            if (input.value !== targetUrl) fillInput();
             const submitBtn = document.querySelector('#load, #download-button, button.btn-download, button[type="submit"], button[aria-label*="download" i]');
             if (submitBtn && !submitBtn.disabled) {
               submitBtn.click();
             }
-          }, 300);
-        } else if (attempts > 30) {
+          }, 350);
+        } else if (attempts > 40) {
           clearInterval(timer);
         }
       }, 200);
@@ -1327,7 +1346,7 @@
         if (typeof GM_setClipboard === 'function') GM_setClipboard(ytUrl);
         if (typeof GM_setValue === 'function') GM_setValue('vd_pending_cobalt', { url: ytUrl, ts: Date.now() });
       } catch {}
-      window.open('https://y2down.cc/', '_blank', 'noopener');
+      window.open(`https://y2down.cc/#vd=${encodeURIComponent(ytUrl)}`, '_blank', 'noopener');
       setStatusLabel('↗');
       setTimeout(() => setStatusLabel(''), 1500);
       return;

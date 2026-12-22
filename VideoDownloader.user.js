@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VideoDownloader
 // @namespace    https://github.com/Kowalski-coder/VideoDownloader
-// @version      1.2.1
+// @version      1.2.2
 // @description  Detects video players on any website, adds an auto-fading download button in the top-left corner, and downloads the playing video in MP4 with original quality and audio.
 // @author       Kowalski-coder
 // @homepageURL  https://github.com/Kowalski-coder/VideoDownloader
@@ -1282,8 +1282,8 @@
     }
   }
 
-  function handleCobaltAutoPaste() {
-    if (!/(^|\.)(cobalt\.tools|cobalt\.meowing\.de)$/i.test(location.hostname)) return false;
+  function handleExternalAutoPaste() {
+    if (!/(^|\.)(y2down\.cc|cobalt\.tools|cobalt\.meowing\.de)$/i.test(location.hostname)) return false;
     try {
       const pending = typeof GM_getValue === 'function' ? GM_getValue('vd_pending_cobalt', null) : null;
       if (!pending || !pending.url || Date.now() - pending.ts > 60000) return true;
@@ -1292,7 +1292,7 @@
       let attempts = 0;
       const timer = setInterval(() => {
         attempts++;
-        const input = document.querySelector('#link-area, input[type="url"], input[placeholder*="link" i], input[placeholder*="url" i], input');
+        const input = document.querySelector('#download-url, #link-area, input[type="url"], input[placeholder*="link" i], input[placeholder*="url" i], input');
         if (input) {
           clearInterval(timer);
           const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -1305,7 +1305,7 @@
           input.dispatchEvent(new Event('change', { bubbles: true }));
 
           setTimeout(() => {
-            const submitBtn = document.querySelector('#download-button, button[type="submit"], button[aria-label*="download" i]');
+            const submitBtn = document.querySelector('#load, #download-button, button.btn-download, button[type="submit"], button[aria-label*="download" i]');
             if (submitBtn && !submitBtn.disabled) {
               submitBtn.click();
             }
@@ -1327,7 +1327,7 @@
         if (typeof GM_setClipboard === 'function') GM_setClipboard(ytUrl);
         if (typeof GM_setValue === 'function') GM_setValue('vd_pending_cobalt', { url: ytUrl, ts: Date.now() });
       } catch {}
-      window.open('https://cobalt.meowing.de/', '_blank', 'noopener');
+      window.open('https://y2down.cc/', '_blank', 'noopener');
       setStatusLabel('↗');
       setTimeout(() => setStatusLabel(''), 1500);
       return;
@@ -1453,12 +1453,12 @@
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', () => {
-      if (handleCobaltAutoPaste()) return;
+      if (handleExternalAutoPaste()) return;
       initObservers();
       refreshActiveVideo(true);
     }, { once: true });
   } else {
-    if (!handleCobaltAutoPaste()) {
+    if (!handleExternalAutoPaste()) {
       initObservers();
       refreshActiveVideo(true);
     }

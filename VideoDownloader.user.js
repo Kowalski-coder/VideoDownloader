@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VideoDownloader
 // @namespace    https://github.com/Kowalski-coder/VideoDownloader
-// @version      1.2.3
+// @version      1.2.4
 // @description  Detects video players on any website, adds an auto-fading download button in the top-left corner, and downloads the playing video in MP4 with original quality and audio.
 // @author       Kowalski-coder
 // @homepageURL  https://github.com/Kowalski-coder/VideoDownloader
@@ -175,6 +175,7 @@
     let mapUrl = null;
     let currentKey = null;
     let targetDuration = 0;
+    let totalDuration = 0;
     let isLive = true;
     let mediaSequence = 0;
 
@@ -184,6 +185,9 @@
 
       if (line.startsWith('#EXT-X-TARGETDURATION:')) {
         targetDuration = parseFloat(line.split(':')[1]) || 0;
+      } else if (line.startsWith('#EXTINF:')) {
+        const dur = parseFloat(line.slice('#EXTINF:'.length).split(',')[0]);
+        if (Number.isFinite(dur) && dur > 0) totalDuration += dur;
       } else if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
         mediaSequence = parseInt(line.split(':')[1], 10) || 0;
       } else if (line.startsWith('#EXT-X-ENDLIST')) {
@@ -239,6 +243,7 @@
       segments,
       mapUrl,
       targetDuration,
+      totalDuration,
       isLive,
       lastFetchedAt: Date.now(),
       lastSegmentAt: prev ? prev.lastSegmentAt : 0,
@@ -753,7 +758,195 @@
     return crypto.subtle.decrypt({ name: 'AES-CBC', iv }, cryptoKey, buffer);
   }
 
-  function remuxTsToMp4(tsBuffers) {
+  function readBoxType(u8, pos) {
+    return String.fromCharCode(u8[pos], u8[pos + 1], u8[pos + 2], u8[pos + 3]);
+  }
+
+  function patchMp4InitDuration(mp4Parts, fallbackDurationSec = 0) {
+    if (!mp4Parts || mp4Parts.length === 0) return;
+
+    // 1. Collect per-track sample durations from moof -> traf -> (tfhd, trun)
+    const trackDurations = new Map(); // trackId -> total ticks
+    const defaultDurs = new Map();    // trackId -> default_sample_duration from trex/tfhd
+
+    const readBoxes = (u8, start, end, onBox) => {
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      let pos = start;
+      while (pos + 8 <= end) {
+        let size = dv.getUint32(pos);
+        const type = readBoxType(u8, pos + 4);
+        let headerSize = 8;
+        if (size === 1 && pos + 16 <= end) {
+          size = Number(dv.getBigUint64(pos + 8));
+          headerSize = 16;
+        } else if (size === 0) {
+          size = end - pos;
+        }
+        if (size < headerSize || pos + size > end) break;
+        onBox(type, pos, pos + headerSize, pos + size, dv);
+        pos += size;
+      }
+    };
+
+    // Read default sample durations from mvex -> trex in init segment
+    const initSeg = mp4Parts[0];
+    readBoxes(initSeg, 0, initSeg.byteLength, (type, _p, hs, end) => {
+      if (type !== 'moov') return;
+      readBoxes(initSeg, hs, end, (t2, _p2, hs2, end2) => {
+        if (t2 !== 'mvex') return;
+        readBoxes(initSeg, hs2, end2, (t3, _p3, hs3, _end3, dv3) => {
+          if (t3 === 'trex') {
+            const trackId = dv3.getUint32(hs3 + 4);
+            const defDur = dv3.getUint32(hs3 + 12);
+            if (defDur > 0) defaultDurs.set(trackId, defDur);
+          }
+        });
+      });
+    });
+
+    // Sum durations across all moof fragments
+    for (let i = 1; i < mp4Parts.length; i++) {
+      const part = mp4Parts[i];
+      readBoxes(part, 0, part.byteLength, (type, _p, hs, end) => {
+        if (type !== 'moof') return;
+        readBoxes(part, hs, end, (t2, _p2, hs2, end2) => {
+          if (t2 !== 'traf') return;
+          let trackId = 0;
+          let tfhdDefDur = 0;
+          let trafTicks = 0;
+          readBoxes(part, hs2, end2, (t3, _p3, hs3, end3, dv3) => {
+            if (t3 === 'tfhd') {
+              const flags = (dv3.getUint8(hs3 + 1) << 16) | (dv3.getUint8(hs3 + 2) << 8) | dv3.getUint8(hs3 + 3);
+              trackId = dv3.getUint32(hs3 + 4);
+              let off = hs3 + 8;
+              if (flags & 0x000001) off += 8; // base-data-offset
+              if (flags & 0x000002) off += 4; // sample-description-index
+              if ((flags & 0x000008) && off + 4 <= end3) {
+                tfhdDefDur = dv3.getUint32(off);
+              }
+            } else if (t3 === 'trun') {
+              const flags = (dv3.getUint8(hs3 + 1) << 16) | (dv3.getUint8(hs3 + 2) << 8) | dv3.getUint8(hs3 + 3);
+              const sampleCount = dv3.getUint32(hs3 + 4);
+              let off = hs3 + 8;
+              if (flags & 0x000001) off += 4; // data-offset
+              if (flags & 0x000004) off += 4; // first-sample-flags
+              const hasDur = Boolean(flags & 0x000100);
+              const hasSize = Boolean(flags & 0x000200);
+              const hasFlags = Boolean(flags & 0x000400);
+              const hasCto = Boolean(flags & 0x000800);
+              const defDur = tfhdDefDur || defaultDurs.get(trackId) || 0;
+              for (let s = 0; s < sampleCount; s++) {
+                if (hasDur && off + 4 <= end3) {
+                  trafTicks += dv3.getUint32(off);
+                  off += 4;
+                } else {
+                  trafTicks += defDur;
+                }
+                if (hasSize) off += 4;
+                if (hasFlags) off += 4;
+                if (hasCto) off += 4;
+              }
+            }
+          });
+          if (trackId && trafTicks > 0) {
+            trackDurations.set(trackId, (trackDurations.get(trackId) || 0) + trafTicks);
+          }
+        });
+      });
+    }
+
+    // 2. Patch mvhd, tkhd, mdhd, and mehd inside initSegment (moov)
+    const writeDur = (dv, pos, ver, val) => {
+      const safe = Math.max(0, Math.round(val));
+      if (ver === 0) {
+        dv.setUint32(pos, Math.min(0xFFFFFFFE, safe));
+      } else {
+        dv.setBigUint64(pos, BigInt(safe));
+      }
+    };
+
+    let mvhdTimescale = 90000;
+    let maxDurationSec = fallbackDurationSec > 0 ? fallbackDurationSec : 0;
+    const trackMeta = new Map(); // trackId -> { mdhdTimescale, durTicks }
+
+    // First pass: gather timescales and compute exact duration in seconds
+    readBoxes(initSeg, 0, initSeg.byteLength, (type, _p, hs, end) => {
+      if (type !== 'moov') return;
+      readBoxes(initSeg, hs, end, (t2, _p2, hs2, end2, dv2) => {
+        if (t2 === 'mvhd') {
+          const ver = dv2.getUint8(hs2);
+          mvhdTimescale = dv2.getUint32(ver === 0 ? hs2 + 12 : hs2 + 20) || 90000;
+        } else if (t2 === 'trak') {
+          let tid = 0;
+          let mdhdTs = 0;
+          readBoxes(initSeg, hs2, end2, (t3, _p3, hs3, end3, dv3) => {
+            if (t3 === 'tkhd') {
+              const ver = dv3.getUint8(hs3);
+              tid = dv3.getUint32(ver === 0 ? hs3 + 12 : hs3 + 20);
+            } else if (t3 === 'mdia') {
+              readBoxes(initSeg, hs3, end3, (t4, _p4, hs4, _end4, dv4) => {
+                if (t4 === 'mdhd') {
+                  const ver = dv4.getUint8(hs4);
+                  mdhdTs = dv4.getUint32(ver === 0 ? hs4 + 12 : hs4 + 20);
+                }
+              });
+            }
+          });
+          if (tid && mdhdTs > 0) {
+            const ticks = trackDurations.get(tid) || 0;
+            trackMeta.set(tid, { mdhdTs, ticks });
+            if (ticks > 0) {
+              const sec = ticks / mdhdTs;
+              if (sec > maxDurationSec) maxDurationSec = sec;
+            }
+          }
+        }
+      });
+    });
+
+    if (maxDurationSec <= 0) return;
+
+    // Second pass: write accurate durations (replacing mux.js's 0xFFFFFFFF placeholder)
+    readBoxes(initSeg, 0, initSeg.byteLength, (type, _p, hs, end) => {
+      if (type !== 'moov') return;
+      readBoxes(initSeg, hs, end, (t2, _p2, hs2, end2, dv2) => {
+        if (t2 === 'mvhd') {
+          const ver = dv2.getUint8(hs2);
+          writeDur(dv2, ver === 0 ? hs2 + 16 : hs2 + 24, ver, maxDurationSec * mvhdTimescale);
+        } else if (t2 === 'mvex') {
+          readBoxes(initSeg, hs2, end2, (t3, _p3, hs3, _end3, dv3) => {
+            if (t3 === 'mehd') {
+              const ver = dv3.getUint8(hs3);
+              writeDur(dv3, hs3 + 4, ver, maxDurationSec * mvhdTimescale);
+            }
+          });
+        } else if (t2 === 'trak') {
+          let tid = 0;
+          readBoxes(initSeg, hs2, end2, (t3, _p3, hs3, end3, dv3) => {
+            if (t3 === 'tkhd') {
+              const ver = dv3.getUint8(hs3);
+              tid = dv3.getUint32(ver === 0 ? hs3 + 12 : hs3 + 20);
+              const meta = trackMeta.get(tid);
+              const sec = meta && meta.ticks > 0 ? meta.ticks / meta.mdhdTs : maxDurationSec;
+              writeDur(dv3, ver === 0 ? hs3 + 20 : hs3 + 28, ver, sec * mvhdTimescale);
+            } else if (t3 === 'mdia') {
+              readBoxes(initSeg, hs3, end3, (t4, _p4, hs4, _end4, dv4) => {
+                if (t4 === 'mdhd') {
+                  const ver = dv4.getUint8(hs4);
+                  const ts = dv4.getUint32(ver === 0 ? hs4 + 12 : hs4 + 20);
+                  const meta = trackMeta.get(tid);
+                  const ticks = meta && meta.ticks > 0 ? meta.ticks : maxDurationSec * ts;
+                  writeDur(dv4, ver === 0 ? hs4 + 16 : hs4 + 24, ver, ticks);
+                }
+              });
+            }
+          });
+        }
+      });
+    });
+  }
+
+  function remuxTsToMp4(tsBuffers, fallbackDurationSec = 0) {
     if (typeof muxjs === 'undefined' || !muxjs.mp4 || !muxjs.mp4.Transmuxer) {
       return null;
     }
@@ -780,6 +973,11 @@
       transmuxer.flush();
 
       if (hasInit && mp4Parts.length > 0) {
+        try {
+          patchMp4InitDuration(mp4Parts, fallbackDurationSec);
+        } catch (patchErr) {
+          console.warn('[VideoDownloader] Duration patch warning:', patchErr);
+        }
         return mp4Parts;
       }
     } catch (err) {
@@ -851,7 +1049,8 @@
       for (const r of results) outParts.push(r);
     } else {
       onProgress(97);
-      const mp4Parts = remuxTsToMp4(results);
+      const fallbackDur = entry.totalDuration || (activeVideo && Number.isFinite(activeVideo.duration) ? activeVideo.duration : 0);
+      const mp4Parts = remuxTsToMp4(results, fallbackDur);
       if (mp4Parts) {
         outParts = mp4Parts;
       } else {

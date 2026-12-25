@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         VideoDownloader
 // @namespace    https://github.com/Kowalski-coder/VideoDownloader
-// @version      1.2.4
+// @version      1.2.5
 // @description  Detects video players on any website, adds an auto-fading download button in the top-left corner, and downloads the playing video in MP4 with original quality and audio.
 // @author       Kowalski-coder
 // @homepageURL  https://github.com/Kowalski-coder/VideoDownloader
@@ -946,6 +946,132 @@
     });
   }
 
+  function buildMfraBox(mp4Parts) {
+    if (!mp4Parts || mp4Parts.length < 2) return null;
+
+    const readBoxes = (u8, start, end, onBox) => {
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      let pos = start;
+      while (pos + 8 <= end) {
+        let size = dv.getUint32(pos);
+        const type = readBoxType(u8, pos + 4);
+        let headerSize = 8;
+        if (size === 1 && pos + 16 <= end) {
+          size = Number(dv.getBigUint64(pos + 8));
+          headerSize = 16;
+        } else if (size === 0) {
+          size = end - pos;
+        }
+        if (size < headerSize || pos + size > end) break;
+        onBox(type, pos, pos + headerSize, pos + size, dv);
+        pos += size;
+      }
+    };
+
+    // Find video track_ID from init segment (handler_type === 'vide')
+    const initSeg = mp4Parts[0];
+    let videoTrackId = 0;
+    readBoxes(initSeg, 0, initSeg.byteLength, (type, _p, hs, end) => {
+      if (type !== 'moov') return;
+      readBoxes(initSeg, hs, end, (t2, _p2, hs2, end2) => {
+        if (t2 !== 'trak') return;
+        let tid = 0;
+        let isVideo = false;
+        readBoxes(initSeg, hs2, end2, (t3, _p3, hs3, end3, dv3) => {
+          if (t3 === 'tkhd') {
+            const ver = dv3.getUint8(hs3);
+            tid = dv3.getUint32(ver === 0 ? hs3 + 12 : hs3 + 20);
+          } else if (t3 === 'mdia') {
+            readBoxes(initSeg, hs3, end3, (t4, _p4, hs4, end4) => {
+              if (t4 === 'hdlr' && hs4 + 12 <= end4) {
+                if (readBoxType(initSeg, hs4 + 8) === 'vide') isVideo = true;
+              }
+            });
+          }
+        });
+        if (isVideo && tid) videoTrackId = tid;
+      });
+    });
+
+    if (!videoTrackId) return null;
+
+    // Collect every video moof offset & tfdt decode time
+    const entries = [];
+    let fileOffset = initSeg.byteLength;
+    for (let i = 1; i < mp4Parts.length; i++) {
+      const part = mp4Parts[i];
+      readBoxes(part, 0, part.byteLength, (type, boxPos, hs, end) => {
+        if (type !== 'moof') return;
+        let trafNum = 0;
+        readBoxes(part, hs, end, (t2, _p2, hs2, end2) => {
+          if (t2 !== 'traf') return;
+          trafNum++;
+          let tid = 0;
+          let tfdtTime = 0n;
+          let hasTfdt = false;
+          readBoxes(part, hs2, end2, (t3, _p3, hs3, end3, dv3) => {
+            if (t3 === 'tfhd' && hs3 + 8 <= end3) {
+              tid = dv3.getUint32(hs3 + 4);
+            } else if (t3 === 'tfdt' && hs3 + 8 <= end3) {
+              const ver = dv3.getUint8(hs3);
+              tfdtTime = ver === 0 ? BigInt(dv3.getUint32(hs3 + 4)) : dv3.getBigUint64(hs3 + 4);
+              hasTfdt = true;
+            }
+          });
+          if (tid === videoTrackId && hasTfdt) {
+            entries.push({ time: tfdtTime, moofOffset: BigInt(fileOffset + boxPos), trafNum });
+          }
+        });
+      });
+      fileOffset += part.byteLength;
+    }
+
+    if (entries.length === 0) return null;
+
+    // Build tfra (v1: 64-bit time & moof_offset, 1-byte traf/trun/sample numbers)
+    const entrySize = 8 + 8 + 1 + 1 + 1; // 19 bytes
+    const tfraSize = 24 + entries.length * entrySize;
+    const mfroSize = 16;
+    const mfraSize = 8 + tfraSize + mfroSize;
+
+    const out = new Uint8Array(mfraSize);
+    const dv = new DataView(out.buffer);
+    const writeType = (pos, str) => {
+      for (let i = 0; i < 4; i++) out[pos + i] = str.charCodeAt(i);
+    };
+
+    // mfra header
+    dv.setUint32(0, mfraSize);
+    writeType(4, 'mfra');
+
+    // tfra header
+    let p = 8;
+    dv.setUint32(p, tfraSize);
+    writeType(p + 4, 'tfra');
+    dv.setUint8(p + 8, 1); // version 1
+    dv.setUint32(p + 12, videoTrackId);
+    dv.setUint32(p + 16, 0); // length_size_of_traf/trun/sample = 0 (1 byte each)
+    dv.setUint32(p + 20, entries.length);
+    p += 24;
+
+    for (const e of entries) {
+      dv.setBigUint64(p, e.time);
+      dv.setBigUint64(p + 8, e.moofOffset);
+      dv.setUint8(p + 16, e.trafNum);
+      dv.setUint8(p + 17, 1); // trun_number
+      dv.setUint8(p + 18, 1); // sample_number
+      p += entrySize;
+    }
+
+    // mfro box
+    dv.setUint32(p, mfroSize);
+    writeType(p + 4, 'mfro');
+    dv.setUint32(p + 8, 0); // version + flags
+    dv.setUint32(p + 12, mfraSize);
+
+    return out;
+  }
+
   function remuxTsToMp4(tsBuffers, fallbackDurationSec = 0) {
     if (typeof muxjs === 'undefined' || !muxjs.mp4 || !muxjs.mp4.Transmuxer) {
       return null;
@@ -965,18 +1091,25 @@
         }
       });
 
+      // Flush after every TS segment so each segment becomes its own seekable moof+mdat fragment
       for (const buf of tsBuffers) {
         if (buf && buf.byteLength) {
           transmuxer.push(new Uint8Array(buf));
+          transmuxer.flush();
         }
       }
-      transmuxer.flush();
 
       if (hasInit && mp4Parts.length > 0) {
         try {
           patchMp4InitDuration(mp4Parts, fallbackDurationSec);
         } catch (patchErr) {
           console.warn('[VideoDownloader] Duration patch warning:', patchErr);
+        }
+        try {
+          const mfra = buildMfraBox(mp4Parts);
+          if (mfra) mp4Parts.push(mfra);
+        } catch (mfraErr) {
+          console.warn('[VideoDownloader] Seek index warning:', mfraErr);
         }
         return mp4Parts;
       }
